@@ -64,18 +64,19 @@ your own API key.
 - The on-device engine uses the internet only to download language packs.
 - A cloud engine receives the text of the screen you translate, and only when
   you tap translate.
-- Captures and photos are never saved. The only runtime permission is the
+- A circled region goes to the Google app only to the search app you pick
+  (Google Lens, Bing,
+  a shopping app or any other app that searches by image), and circled text to your search app only when you tap *Search text*.
+- Captures and photos are never saved unless you save a region. The only runtime permission is the
   camera, requested when you first open it.
 
 ## Languages
 
-**Recognition:** Latin-script languages, Chinese, Japanese, Korean and Arabic.
-Cyrillic and Devanagari are not recognized yet.
+**Recognition:** Latin-script languages, Chinese, Japanese, Korean, Arabic and
+Cyrillic. Devanagari is not recognized yet.
 
-Arabic is read with Tesseract, since ML Kit cannot read it. It runs on every
-capture when **Read Arabic script** is on under *Tips & advanced*, which is the
-default when the phone's languages include Arabic, Persian or Urdu. Reading
-then takes a little longer.
+Arabic and Cyrillic are read with Tesseract, since ML Kit cannot read them. It
+runs in the background on every image; ML Kit's text can be used meanwhile.
 
 **Translation:** about 60 languages on device; cloud engines cover whatever
 the service supports.

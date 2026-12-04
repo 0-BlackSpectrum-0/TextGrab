@@ -10,42 +10,31 @@ import kotlinx.coroutines.sync.Mutex
 import kotlinx.coroutines.sync.withLock
 import kotlinx.coroutines.withContext
 
-/**
- * Recognition for a script ML Kit lacks, through Tesseract and a bundled model. ML Kit drops
- * Arabic without a trace and reads Cyrillic as Latin look-alikes, so neither can be fixed there.
- */
 class ScriptOcr private constructor(
     private val language: String,
-    private val prefKey: String,
-    /** Languages written in this script, for which reading it on every capture is on by default. */
-    private val scriptLanguages: Set<String>,
+    val margin: Float,
+    private val lookAlikes: String,
     private val isScript: (Char) -> Boolean,
 ) {
-
     class Line(val box: RectF, val words: List<Pair<String, RectF>>, val blockId: Int, val confidence: Float)
 
     companion object {
-        /** A line Tesseract is less sure of than this is almost always another script misread. */
         private const val MIN_LINE_CONFIDENCE = 0.6f
 
-        /** Below this a line must be almost purely letters of the script to count. */
         private const val SURE_LINE_CONFIDENCE = 0.8f
+
+        private const val SHORT_LINE_CONFIDENCE = 0.9f
 
         private const val MIN_WORD_CONFIDENCE = 0.3f
 
-        private const val PREFS = "recognition"
-
-        val ARABIC = ScriptOcr("ara", "arabic", setOf("ar", "fa", "ur", "ps", "ckb", "sd", "ug")) {
+        val ARABIC = ScriptOcr("ara", margin = -0.1f, lookAlikes = "") {
             it.code.let { c ->
                 c in 0x0600..0x06FF || c in 0x0750..0x077F || c in 0x08A0..0x08FF ||
                     c in 0xFB50..0xFDFF || c in 0xFE70..0xFEFF
             }
         }
 
-        val CYRILLIC = ScriptOcr(
-            "rus", "cyrillic",
-            setOf("ru", "uk", "be", "bg", "sr", "mk", "kk", "ky", "mn", "tg"),
-        ) { it.code in 0x0400..0x052F }
+        val CYRILLIC = ScriptOcr("rus", margin = 0.17f, lookAlikes = "АВЕЗКМНОРСТУХЅІЈасеорухзкмнтвѕіј") { it.code in 0x0400..0x052F }
 
         val all = listOf(ARABIC, CYRILLIC)
     }
@@ -53,20 +42,8 @@ class ScriptOcr private constructor(
     private val lock = Mutex()
     private var tess: TessBaseAPI? = null
 
-    /** Whether every capture is also read in this script, at the cost of a slower read. */
-    fun isEnabled(context: Context): Boolean =
-        context.getSharedPreferences(PREFS, Context.MODE_PRIVATE)
-            .getBoolean(prefKey, systemUsesScript())
-
-    fun setEnabled(context: Context, enabled: Boolean) {
-        context.getSharedPreferences(PREFS, Context.MODE_PRIVATE).edit()
-            .putBoolean(prefKey, enabled).apply()
-    }
-
-    private fun systemUsesScript(): Boolean {
-        val locales = android.os.LocaleList.getDefault()
-        return (0 until locales.size()).any { locales[it].language in scriptLanguages }
-    }
+    fun isDistinct(line: Line): Boolean =
+        line.words.any { w -> w.first.any { isScript(it) && it !in lookAlikes } }
 
     suspend fun read(context: Context, bitmap: Bitmap): List<Line> = withContext(Dispatchers.Default) {
         lock.withLock {
@@ -84,7 +61,6 @@ class ScriptOcr private constructor(
     }
 
     fun release() {
-        // A read in flight holds the lock; it is cheap enough to keep the engine until next time.
         if (!lock.tryLock()) return
         try {
             tess?.recycle()
@@ -117,7 +93,7 @@ class ScriptOcr private constructor(
     }
 
     private fun collect(api: TessBaseAPI): List<Line> {
-        api.getUTF8Text() // runs recognition; the iterator below reads its result
+        api.getUTF8Text()
         val it = api.resultIterator ?: return emptyList()
         val lines = ArrayList<Line>()
         var words = ArrayList<Pair<String, RectF>>()
@@ -153,13 +129,12 @@ class ScriptOcr private constructor(
         if (confidence < MIN_LINE_CONFIDENCE) return null
         val text = words.joinToString("") { it.first }
         val letters = text.count { it.isLetter() }
-        // Mostly letters of the script, or Tesseract is reading another script with the wrong model.
         val native = text.count(isScript)
         if (letters == 0 || native * 2 < letters) return null
-        // Icons read as a few glyphs of the script mixed with digits and symbols.
         val purity = if (confidence < SURE_LINE_CONFIDENCE) 0.9f else 0.7f
         if (native < 2 || native < purity * text.length) return null
         if (words.none { w -> w.first.count(isScript) >= 3 }) return null
+        if (words.none { w -> w.first.count(isScript) >= 4 } && confidence < SHORT_LINE_CONFIDENCE) return null
         val box = RectF(words[0].second).apply { words.forEach { union(it.second) } }
         return Line(box, words, block, confidence)
     }
