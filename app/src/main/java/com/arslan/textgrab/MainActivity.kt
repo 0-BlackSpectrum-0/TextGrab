@@ -14,14 +14,19 @@ import androidx.core.content.ContextCompat
 import androidx.core.content.FileProvider
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.withContext
+import kotlinx.coroutines.sync.withLock
 import java.io.File
 import android.content.Intent
 import android.graphics.Bitmap
+import android.graphics.Color
 import android.graphics.RectF
 import android.net.Uri
 import android.os.Build
 import android.os.Bundle
+import android.view.HapticFeedbackConstants
+import android.view.MotionEvent
 import android.view.View
+import android.view.animation.OvershootInterpolator
 import android.widget.TextView
 import androidx.activity.addCallback
 import androidx.activity.enableEdgeToEdge
@@ -31,6 +36,9 @@ import androidx.appcompat.app.AppCompatActivity
 import androidx.core.splashscreen.SplashScreen.Companion.installSplashScreen
 import androidx.core.view.ViewCompat
 import androidx.core.view.WindowInsetsCompat
+import androidx.core.view.descendants
+import androidx.core.view.doOnLayout
+import androidx.core.view.isGone
 import androidx.core.view.isVisible
 import androidx.core.view.updatePadding
 import androidx.lifecycle.lifecycleScope
@@ -46,24 +54,28 @@ import kotlinx.coroutines.Deferred
 import kotlinx.coroutines.Job
 import kotlinx.coroutines.delay
 import kotlinx.coroutines.launch
-import kotlin.math.max
-import kotlin.math.min
+import kotlin.math.roundToInt
 
 open class MainActivity : AppCompatActivity(), SelectableOcrView.Listener {
     companion object {
+        private var searchApps: List<Triple<android.content.pm.ResolveInfo, CharSequence, android.graphics.drawable.Drawable>>? = null
+        private var searchAppsSeq = 0
+        private val searchAppsLock = kotlinx.coroutines.sync.Mutex()
         const val EXTRA_CAPTURED_SCREEN = "com.arslan.textgrab.CAPTURED_SCREEN"
         const val ACTION_CAMERA_PHOTO = "com.arslan.textgrab.action.CAMERA_PHOTO"
 
         private const val STATE_LAUNCHED_FOR_CAMERA = "launched_for_camera"
+        private const val TOP_BAR_MORPH_MS = 350L
+        private const val TOP_BAR_SLIDE_MS = 350L
+        private const val BUTTON_PRESS_SCALE = 0.88f
+        private const val SPRING_TENSION = 2.5f
+        private const val SPRING_MS = 320L
         private const val STATE_CAMERA_OPEN = "camera_open"
 
         private const val SELECTION_POLL_MS = 200L
 
-        private const val TOOLBAR_SHOW_MS = 220L
         private const val BACK_PEEK = 0.4f
         private const val SHEET_SLIDE_MS = 220L
-        private const val TOOLBAR_HIDE_MS = 140L
-        private const val TOOLBAR_POP_SCALE = 0.85f
 
         private const val SPLASH_FADE_MS = 150L
 
@@ -104,14 +116,16 @@ open class MainActivity : AppCompatActivity(), SelectableOcrView.Listener {
 
     private var launchedForCamera = false
     private var cameraOpen = false
-    private var viewingCameraPhoto = false
+    private var viewingPickedImage = false
 
     private val takePhoto =
         registerForActivityResult(ActivityResultContracts.StartActivityForResult()) { result ->
             cameraOpen = false
             when {
-                result.resultCode == RESULT_OK -> openImage(Uri.fromFile(cameraFile), fromCamera = true)
+                result.resultCode == RESULT_OK -> openImage(Uri.fromFile(cameraFile))
                 launchedForCamera -> finish()
+                binding.viewerGroup.isVisible -> Unit
+                this is CaptureViewerActivity -> finish()
                 else -> showHome()
             }
         }
@@ -120,6 +134,7 @@ open class MainActivity : AppCompatActivity(), SelectableOcrView.Listener {
         val capturing = intent?.getBooleanExtra(EXTRA_CAPTURED_SCREEN, false) == true
         val splash = installSplashScreen()
         super.onCreate(savedInstanceState)
+        lifecycleScope.launch { imageSearchApps() }
 
         splash.setKeepOnScreenCondition { !contentReady }
 
@@ -160,6 +175,26 @@ open class MainActivity : AppCompatActivity(), SelectableOcrView.Listener {
         binding.btnCamera.isVisible =
             packageManager.hasSystemFeature(android.content.pm.PackageManager.FEATURE_CAMERA_ANY)
         binding.btnCamera.setOnClickListener { launchCamera() }
+        binding.btnSourceCamera.isVisible = binding.btnCamera.isVisible
+        binding.btnColorPick.addOnCheckedChangeListener { _, checked -> binding.ocrView.colorPicking = checked }
+        for (button in binding.topBar.descendants.filterIsInstance<com.google.android.material.button.MaterialButton>()) {
+            button.setOnTouchListener { v, e ->
+                when (e.actionMasked) {
+                    MotionEvent.ACTION_DOWN -> {
+                        v.performHapticFeedback(HapticFeedbackConstants.VIRTUAL_KEY)
+                        springScale(v, BUTTON_PRESS_SCALE, SelectableOcrView.EMPHASIZED_DECELERATE)
+                    }
+                    MotionEvent.ACTION_UP, MotionEvent.ACTION_CANCEL ->
+                        springScale(v, 1f, OvershootInterpolator(SPRING_TENSION))
+                }
+                false
+            }
+        }
+        binding.btnSourcePick.setOnClickListener { binding.btnPick.performClick() }
+        binding.btnSourceCamera.setOnClickListener {
+            cameraOpen = true
+            takePhoto.launch(Intent(this, CameraActivity::class.java))
+        }
         OcrEngine.warmUp()
 
         binding.btnAccessibility.setOnClickListener {
@@ -191,20 +226,13 @@ open class MainActivity : AppCompatActivity(), SelectableOcrView.Listener {
             LanguagePacksSheet(this) { refreshTranslationRows() }.show()
         }
         binding.rowEngine.setOnClickListener {
-            TranslationEngineSheet(this) { refreshTranslationRows() }.show()
+            startActivity(Intent(this, TranslationEnginesActivity::class.java))
         }
 
         binding.rowDonate.setOnClickListener {
             runCatching { startActivity(Intent(Intent.ACTION_VIEW, Uri.parse(getString(R.string.buymeacoffee_url)))) }
         }
         binding.btnBack.setOnClickListener { onBackFromViewer() }
-        binding.btnSelectAll.setOnClickListener { binding.ocrView.selectAll() }
-        binding.btnCopyAll.setOnClickListener {
-            currentResult?.fullText?.takeIf { it.isNotBlank() }?.let { copyToClipboard(it) }
-        }
-        binding.btnShareAll.setOnClickListener {
-            currentResult?.fullText?.takeIf { it.isNotBlank() }?.let { shareText(it) }
-        }
         binding.btnTextMode.setOnClickListener { showTextSheet() }
         binding.btnTranslateAll.setOnClickListener {
             if (binding.ocrView.translations != null) resetTranslation() else translateScreen()
@@ -222,6 +250,11 @@ open class MainActivity : AppCompatActivity(), SelectableOcrView.Listener {
         }
         binding.toolbarSelectAll.setOnClickListener { binding.ocrView.selectAll() }
         binding.toolbarShare.setOnClickListener { binding.ocrView.selectedText?.let { shareText(it) } }
+        binding.toolbarTranslate.setOnClickListener {
+            val lines = binding.ocrView.selectedLines ?: return@setOnClickListener
+            binding.ocrView.clearSelection()
+            translateScreen(lines)
+        }
         binding.toolbarSearch.setOnClickListener { binding.ocrView.selectedText?.let { searchWeb(it) } }
 
         onBackPressedDispatcher.addCallback(this) {
@@ -347,7 +380,7 @@ open class MainActivity : AppCompatActivity(), SelectableOcrView.Listener {
                 when {
                     photoTaken -> {
                         launchedForCamera = true
-                        openImage(Uri.fromFile(cameraFile), fromCamera = true)
+                        openImage(Uri.fromFile(cameraFile))
                     }
                     cameraOpen -> showCameraPending()
                     else -> showHome()
@@ -364,15 +397,15 @@ open class MainActivity : AppCompatActivity(), SelectableOcrView.Listener {
 
     private fun showCameraPending() {
         clearViewerContent()
-        viewingCameraPhoto = false
+        viewingPickedImage = false
         binding.homeGroup.isVisible = false
         binding.viewerGroup.isVisible = false
         binding.progressGroup.isVisible = false
     }
 
-    private fun openImage(uri: Uri, fromCamera: Boolean = false) {
-        viewingCameraPhoto = fromCamera
-        setCapturePreview(fromCamera)
+    private fun openImage(uri: Uri) {
+        viewingPickedImage = true
+        setCapturePreview(true)
 
         showViewer(loading = true)
         startOcr {
@@ -380,13 +413,11 @@ open class MainActivity : AppCompatActivity(), SelectableOcrView.Listener {
                 val bitmap = try {
                     ImageLoader.load(this@MainActivity, uri)
                 } finally {
-                    if (fromCamera) cameraFile.delete()
+                    if (uri.path == cameraFile.path) cameraFile.delete()
                 }
                 showImage(bitmap)
-                if (fromCamera) {
-                    binding.ocrView.playCaptureEntry()
-                    playToolbarEntry()
-                }
+                binding.ocrView.playCaptureEntry()
+                playToolbarEntry()
                 recognize(bitmap)
             } catch (e: CancellationException) {
                 throw e
@@ -403,7 +434,7 @@ open class MainActivity : AppCompatActivity(), SelectableOcrView.Listener {
     }
 
     private fun openCapture(capture: CaptureHolder.Capture) {
-        viewingCameraPhoto = false
+        viewingPickedImage = false
         setCapturePreview(true)
         clearOpenTransition()
 
@@ -474,8 +505,9 @@ open class MainActivity : AppCompatActivity(), SelectableOcrView.Listener {
 
     private fun showImage(bitmap: Bitmap) {
         resetTranslation()
-        binding.selectionToolbar.isVisible = false
-        for (v in arrayOf(binding.topBar, binding.ocrProgress, binding.selectionToolbar)) {
+        binding.mainActions.isVisible = true
+        binding.selectionActions.isVisible = false
+        for (v in arrayOf(binding.topBar, binding.ocrProgress)) {
             v.animate().cancel()
             v.alpha = 1f
         }
@@ -522,7 +554,7 @@ open class MainActivity : AppCompatActivity(), SelectableOcrView.Listener {
         binding.viewerGroup.isVisible = false
         binding.progressGroup.isVisible = false
         launchedWithImage = false
-        viewingCameraPhoto = false
+        viewingPickedImage = false
     }
 
     private fun showViewer(loading: Boolean) {
@@ -530,7 +562,8 @@ open class MainActivity : AppCompatActivity(), SelectableOcrView.Listener {
         binding.viewerGroup.isVisible = true
         binding.progressGroup.isVisible = loading
         if (loading) {
-            binding.selectionToolbar.isVisible = false
+            binding.mainActions.isVisible = true
+            binding.selectionActions.isVisible = false
 
             clearViewerContent()
         }
@@ -540,22 +573,21 @@ open class MainActivity : AppCompatActivity(), SelectableOcrView.Listener {
         ocrJob?.cancel()
         ocrJob = null
         resetTranslation()
-        binding.selectionToolbar.isVisible = false
+        binding.mainActions.isVisible = true
+        binding.selectionActions.isVisible = false
         binding.ocrProgress.hide()
         binding.ocrView.clear()
         currentBitmap = null
         currentResult = null
+        translations.clear()
+        translatedResult = null
     }
 
     private fun onBackFromViewer() {
-        if (viewingCameraPhoto) {
-            launchCamera()
-            return
-        }
-
-        if (launchedWithImage && binding.ocrView.canPlayCaptureExit) {
+        val closes = launchedWithImage || viewingPickedImage
+        if (closes && binding.ocrView.canPlayCaptureExit) {
             val fadeOut = (SelectableOcrView.CAPTURE_TRANSITION_MS * TOOLBAR_DURATION).toLong()
-            for (v in arrayOf(binding.topBar, binding.ocrProgress, binding.selectionToolbar)) {
+            for (v in arrayOf(binding.topBar, binding.ocrProgress)) {
                 v.animate()
                     .alpha(0f)
                     .setStartDelay(0)
@@ -570,50 +602,17 @@ open class MainActivity : AppCompatActivity(), SelectableOcrView.Listener {
         }
 
         clearViewerContent()
-        if (launchedWithImage) closeScreen() else showHome()
+        if (closes) closeScreen() else showHome()
     }
 
-    override fun onSelectionChanged(text: String?, anchor: RectF?) {
-        val toolbar = binding.selectionToolbar
-        if (text == null || anchor == null) {
-            if (!toolbar.isVisible || toolbarHiding) return
-            toolbarHiding = true
-            toolbar.animate().cancel()
-            toolbar.animate()
-                .alpha(0f).scaleX(TOOLBAR_POP_SCALE).scaleY(TOOLBAR_POP_SCALE)
-                .setStartDelay(0)
-                .setDuration(TOOLBAR_HIDE_MS)
-                .setInterpolator(SelectableOcrView.EMPHASIZED_ACCELERATE)
-                .withEndAction {
-                    toolbar.isVisible = false
-                    toolbarHiding = false
-                }
-            return
-        }
-        val appearing = !toolbar.isVisible || toolbarHiding
-        toolbarHiding = false
-        if (!appearing) {
-            positionToolbar(anchor)
-            return
-        }
-        toolbar.animate().cancel()
-        toolbar.alpha = 0f
-        toolbar.isVisible = true
-        toolbar.post {
-            positionToolbar(anchor)
-            toolbar.pivotX = toolbar.width / 2f
-            toolbar.pivotY = toolbar.height.toFloat()
-            toolbar.scaleX = TOOLBAR_POP_SCALE
-            toolbar.scaleY = TOOLBAR_POP_SCALE
-            toolbar.animate()
-                .alpha(1f).scaleX(1f).scaleY(1f)
-                .setStartDelay(0)
-                .setDuration(TOOLBAR_SHOW_MS)
-                .setInterpolator(SelectableOcrView.EMPHASIZED_DECELERATE)
+    override fun onSelectionChanged(text: String?) {
+        val selecting = text != null
+        if (binding.selectionActions.isVisible == selecting) return
+        morphTopBar {
+            binding.mainActions.isGone = selecting
+            binding.selectionActions.isVisible = selecting
         }
     }
-
-    private var toolbarHiding = false
 
     override fun onCodeTapped(code: QrScanner.Code) {
         val text = code.text
@@ -638,33 +637,27 @@ open class MainActivity : AppCompatActivity(), SelectableOcrView.Listener {
         sheet.show()
     }
 
-    private fun positionToolbar(anchor: RectF) {
-        val toolbar = binding.selectionToolbar
-        val container = binding.viewerGroup
-        val margin = resources.displayMetrics.density * 12f
-
-        var x = anchor.centerX() - toolbar.width / 2f
-        x = max(margin, min(x, container.width - toolbar.width - margin))
-
-        var y = anchor.top - toolbar.height - margin * 1.5f
-        if (y < container.height * 0.12f) y = anchor.bottom + margin * 1.5f
-        y = max(margin, min(y, container.height - toolbar.height - margin))
-
-        toolbar.translationX = x
-        toolbar.translationY = y
+    override fun onRegionSelected(region: Rect) {
+        lifecycleScope.launch { showRegionSheet(region) }
     }
 
-    override fun onRegionSelected(region: Rect) {
+    private suspend fun showRegionSheet(region: Rect) {
+        val found = imageSearchApps()
         val source = currentBitmap ?: return
         val shot = Bitmap.createBitmap(source, region.left, region.top, region.width(), region.height())
         val sheet = BottomSheetDialog(this)
         val view = layoutInflater.inflate(R.layout.sheet_region, null)
-        view.findViewById<ImageView>(R.id.regionPreview).setImageBitmap(shot)
         val text = currentResult?.textIn(RectF(region)).orEmpty()
-        view.findViewById<View>(R.id.regionTextGroup).isVisible = text.isNotEmpty()
+        for (id in intArrayOf(R.id.regionTextCard, R.id.regionSearchText)) {
+            view.findViewById<View>(id).isVisible = text.isNotEmpty()
+        }
         view.findViewById<TextView>(R.id.regionText).text = text
         view.findViewById<View>(R.id.regionCopy).setOnClickListener {
-            copyToClipboard(text)
+            lifecycleScope.launch {
+                val clipboard = getSystemService(CLIPBOARD_SERVICE) as ClipboardManager
+                clipboard.setPrimaryClip(ClipData.newUri(contentResolver, getString(R.string.app_name), shotUri(shot)))
+                if (Build.VERSION.SDK_INT < 33) Snackbar.make(binding.root, R.string.copied, Snackbar.LENGTH_SHORT).show()
+            }
             sheet.dismiss()
         }
         view.findViewById<View>(R.id.regionSearchText).setOnClickListener {
@@ -672,29 +665,24 @@ open class MainActivity : AppCompatActivity(), SelectableOcrView.Listener {
             sheet.dismiss()
         }
         val engines = view.findViewById<android.view.ViewGroup>(R.id.regionEngines)
-        val found = imageSearchApps()
         for (app in found.ifEmpty { listOf(null) }) {
-            val button = com.google.android.material.chip.Chip(this)
+            val button = layoutInflater.inflate(R.layout.item_share_target, engines, false)
+            val icon = button.findViewById<ImageView>(R.id.targetIcon)
+            val label = button.findViewById<TextView>(R.id.targetLabel)
             if (app != null) {
-                val name = app.activityInfo.applicationInfo.loadLabel(packageManager)
-                button.text = name
-                button.chipIcon = app.loadIcon(packageManager)
+                val name = app.second
+                label.text = name
+                icon.setImageDrawable(app.third)
                 button.contentDescription = getString(R.string.region_search_image, name)
             } else {
-                button.text = getString(R.string.region_search_image_any)
-                button.setChipIconResource(R.drawable.ic_search)
+                label.text = getString(R.string.region_search_image_any)
+                icon.setImageResource(R.drawable.ic_search)
             }
-            button.chipIconSize = resources.displayMetrics.density * 24f
-            button.isChipIconVisible = true
             button.setOnClickListener {
-                shareRegion(shot, app?.activityInfo?.let { android.content.ComponentName(it.packageName, it.name) })
+                shareRegion(shot, app?.first?.activityInfo?.let { android.content.ComponentName(it.packageName, it.name) })
                 sheet.dismiss()
             }
             engines.addView(button)
-        }
-        view.findViewById<View>(R.id.regionTranslate).setOnClickListener {
-            sheet.dismiss()
-            translateScreen()
         }
         view.findViewById<View>(R.id.regionShare).setOnClickListener {
             shareRegion(shot)
@@ -711,6 +699,61 @@ open class MainActivity : AppCompatActivity(), SelectableOcrView.Listener {
                 saveRegion(shot)
             }
             sheet.dismiss()
+        }
+        sheet.setContentView(view)
+        sheet.behavior.skipCollapsed = true
+        sheet.behavior.state = com.google.android.material.bottomsheet.BottomSheetBehavior.STATE_EXPANDED
+        slideAwayOnBack(sheet)
+        sheet.window?.setDimAmount(0f)
+        sheet.setOnShowListener {
+            val panel = sheet.findViewById<View>(com.google.android.material.R.id.design_bottom_sheet)
+            panel?.doOnLayout { binding.ocrView.focusRegion((binding.root.height - it.height).toFloat()) }
+        }
+        slideTopBar(visible = false)
+        sheet.setOnDismissListener {
+            binding.ocrView.releaseRegion()
+            slideTopBar(visible = true)
+        }
+        sheet.show()
+    }
+
+    private fun springScale(view: View, scale: Float, easing: android.animation.TimeInterpolator) {
+        view.animate().scaleX(scale).scaleY(scale).setStartDelay(0).setDuration(SPRING_MS).setInterpolator(easing)
+    }
+
+    private fun morphTopBar(change: () -> Unit) {
+        android.transition.TransitionManager.beginDelayedTransition(
+            binding.topBar.parent as android.view.ViewGroup,
+            android.transition.TransitionSet()
+                .addTransition(android.transition.ChangeBounds())
+                .addTransition(android.transition.Fade())
+                .setDuration(TOP_BAR_MORPH_MS)
+                .setInterpolator(SelectableOcrView.EMPHASIZED_DECELERATE),
+        )
+        change()
+    }
+
+    override fun onColorPicked(color: Int) {
+        binding.btnColorPick.isChecked = false
+        val sheet = BottomSheetDialog(this)
+        val view = layoutInflater.inflate(R.layout.sheet_color, null)
+        view.findViewById<ImageView>(R.id.colorSwatch).setImageDrawable(android.graphics.drawable.ColorDrawable(color))
+        val hsl = FloatArray(3).also { androidx.core.graphics.ColorUtils.colorToHSL(color, it) }
+        val values = listOf(
+            "#" + (color and 0xFFFFFF).toString(16).padStart(6, '0').uppercase(),
+            "rgb(${Color.red(color)}, ${Color.green(color)}, ${Color.blue(color)})",
+            "hsl(${hsl[0].roundToInt()}, ${(hsl[1] * 100).roundToInt()}%, ${(hsl[2] * 100).roundToInt()}%)",
+        )
+        val group = view.findViewById<android.view.ViewGroup>(R.id.colorValues)
+        for (value in values) {
+            val chip = com.google.android.material.chip.Chip(this)
+            chip.text = value
+            chip.setChipIconResource(R.drawable.ic_copy)
+            chip.setOnClickListener {
+                copyToClipboard(value)
+                sheet.dismiss()
+            }
+            group.addView(chip)
         }
         sheet.setContentView(view)
         sheet.behavior.skipCollapsed = true
@@ -742,26 +785,47 @@ open class MainActivity : AppCompatActivity(), SelectableOcrView.Listener {
         })
     }
 
-    private fun imageSearchApps(): List<android.content.pm.ResolveInfo> {
-        fun send(type: String) = Intent(Intent.ACTION_SEND).setType(type)
-        fun apps(intent: Intent) = packageManager.queryIntentActivities(intent, 0).map { it.activityInfo.packageName }.toSet()
-        val general = apps(send("video/mp4")) + apps(send("application/pdf")) +
-            apps(Intent(Intent.ACTION_ATTACH_DATA).setType("image/png")) + packageName
-        return packageManager.queryIntentActivities(send("image/png"), 0)
-            .filter { it.activityInfo.packageName !in general }
-            .distinctBy { it.activityInfo.packageName }
-            .sortedBy { it.activityInfo.applicationInfo.loadLabel(packageManager).toString().lowercase() }
+    private suspend fun imageSearchApps() = withContext(Dispatchers.IO) {
+        searchAppsLock.withLock {
+            val changed = packageManager.getChangedPackages(searchAppsSeq)
+            searchApps?.takeIf { changed == null }?.let { return@withLock it }
+            fun send(type: String) = Intent(Intent.ACTION_SEND).setType(type)
+            fun apps(intent: Intent) = packageManager.queryIntentActivities(intent, 0).map { it.activityInfo.packageName }
+            val general = (apps(send("video/mp4")) + apps(send("application/pdf")) +
+                apps(Intent(Intent.ACTION_ATTACH_DATA).setType("image/png")) + packageName).toHashSet()
+            packageManager.queryIntentActivities(send("image/png"), 0)
+                .filter { it.activityInfo.packageName !in general }
+                .distinctBy { it.activityInfo.packageName }
+                .map { Triple(it, it.activityInfo.applicationInfo.loadLabel(packageManager), it.loadIcon(packageManager)) }
+                .sortedBy { it.second.toString().lowercase() }
+                .also {
+                    searchApps = it
+                    changed?.let { c -> searchAppsSeq = c.sequenceNumber }
+                }
+        }
+    }
+
+    private fun slideTopBar(visible: Boolean) {
+        val bar = binding.topBar
+        bar.animate()
+            .alpha(if (visible) 1f else 0f)
+            .translationY(if (visible) 0f else -bar.bottom.toFloat())
+            .setStartDelay(0)
+            .setDuration(TOP_BAR_SLIDE_MS)
+            .setInterpolator(if (visible) SelectableOcrView.EMPHASIZED_DECELERATE else SelectableOcrView.EMPHASIZED_ACCELERATE)
+    }
+
+    private suspend fun shotUri(shot: Bitmap): Uri = withContext(Dispatchers.IO) {
+        val dir = File(cacheDir, "shots").apply { mkdirs() }
+        dir.listFiles()?.forEach { it.delete() }
+        val file = File(dir, "TextGrab_${System.currentTimeMillis()}.png")
+        file.outputStream().use { shot.compress(Bitmap.CompressFormat.PNG, 100, it) }
+        FileProvider.getUriForFile(this@MainActivity, "$packageName.files", file)
     }
 
     private fun shareRegion(shot: Bitmap, target: android.content.ComponentName? = null) {
         lifecycleScope.launch {
-            val uri = withContext(Dispatchers.IO) {
-                val dir = File(cacheDir, "shots").apply { mkdirs() }
-                dir.listFiles()?.forEach { it.delete() }
-                val file = File(dir, "TextGrab_${System.currentTimeMillis()}.png")
-                file.outputStream().use { shot.compress(Bitmap.CompressFormat.PNG, 100, it) }
-                FileProvider.getUriForFile(this@MainActivity, "$packageName.files", file)
-            }
+            val uri = shotUri(shot)
             val send = Intent(Intent.ACTION_SEND).apply {
                 type = "image/png"
                 putExtra(Intent.EXTRA_STREAM, uri)
@@ -871,7 +935,7 @@ open class MainActivity : AppCompatActivity(), SelectableOcrView.Listener {
         sheet.show()
     }
 
-    private fun translateScreen() {
+    private fun translateScreen(lines: Set<Int>? = null) {
         val target = Translator.defaultTarget(this)
         translateJob?.cancel()
         if (ocrJob?.isActive == true) binding.ocrView.clearSelection()
@@ -885,11 +949,16 @@ open class MainActivity : AppCompatActivity(), SelectableOcrView.Listener {
             binding.ocrProgress.show()
             var downloadNote: Snackbar? = null
             try {
-                val outcome = Translator.translate(this@MainActivity, result, target) {
+                if (translatedResult !== result) {
+                    translations.clear()
+                    translatedResult = result
+                }
+                val key = "${EngineSettings.selectedId(this@MainActivity)}|$target|${lines?.sorted()}"
+                val outcome = translations[key] ?: Translator.translate(this@MainActivity, result, target, lines) {
                     downloadNote = Snackbar.make(
                         binding.root, R.string.downloading_models, Snackbar.LENGTH_INDEFINITE
                     ).also { it.show() }
-                }
+                }.also { translations[key] = it }
                 if (currentResult !== result) return@launch
                 if (outcome.sources.isEmpty()) {
                     Snackbar.make(
@@ -926,6 +995,9 @@ open class MainActivity : AppCompatActivity(), SelectableOcrView.Listener {
             }
         }
     }
+
+    private val translations = HashMap<String, Translator.Outcome>()
+    private var translatedResult: OcrEngine.Result? = null
 
     private fun resetTranslation() {
         translateJob?.cancel()

@@ -35,11 +35,13 @@ class SelectableOcrView @JvmOverloads constructor(
     attrs: AttributeSet? = null,
 ) : View(context, attrs) {
     interface Listener {
-        fun onSelectionChanged(text: String?, anchor: RectF?)
+        fun onSelectionChanged(text: String?)
 
         fun onCodeTapped(code: QrScanner.Code)
 
         fun onRegionSelected(region: Rect) {}
+
+        fun onColorPicked(color: Int) {}
     }
 
     private val regionPath = Path()
@@ -53,6 +55,10 @@ class SelectableOcrView @JvmOverloads constructor(
     private var regionDim = 0f
 
     private var regionFinish = -1f
+    private val heldRect = Path()
+    private val heldBounds = RectF()
+    private var heldAlpha = 0f
+    private var matrixAnimator: ValueAnimator? = null
     private var finishAnimator: ValueAnimator? = null
 
     private val regionFx = ValueAnimator.ofFloat(0f, 1f).apply {
@@ -69,6 +75,23 @@ class SelectableOcrView @JvmOverloads constructor(
     private var pinched = false
 
     var listener: Listener? = null
+
+    var colorPicking = false
+
+    private var picking = false
+    private var pickX = 0f
+    private var pickY = 0f
+    private var pickColor = 0
+    private var loupeAlpha = 0f
+    private var loupeAnimator: ValueAnimator? = null
+    private val loupeMatrix = Matrix()
+    private val loupePath = Path()
+    private val loupeBitmapPaint = Paint()
+    private val loupeRing = Paint(Paint.ANTI_ALIAS_FLAG).apply { style = Paint.Style.STROKE }
+    private val loupeOutline = Paint(Paint.ANTI_ALIAS_FLAG).apply {
+        style = Paint.Style.STROKE
+        color = MaterialColors.getColor(context, com.google.android.material.R.attr.colorOutline, Color.GRAY)
+    }
 
     var capturePreview = false
         set(value) {
@@ -186,6 +209,8 @@ class SelectableOcrView @JvmOverloads constructor(
     }
     private val overlayBgPaint = Paint(Paint.ANTI_ALIAS_FLAG)
     private val overlayTextPaint = Paint(Paint.ANTI_ALIAS_FLAG or Paint.SUBPIXEL_TEXT_FLAG)
+    private val sizePaint = Paint(Paint.ANTI_ALIAS_FLAG)
+    private val sizeBounds = Rect()
     private val backgroundPaint = Paint().apply {
         color = MaterialColors.getColor(
             this@SelectableOcrView,
@@ -228,6 +253,7 @@ class SelectableOcrView @JvmOverloads constructor(
         selStart = -1
         selEnd = -1
         translations = null
+        dropHeld()
         if (width > 0 && height > 0) resetFit()
         invalidate()
     }
@@ -249,6 +275,7 @@ class SelectableOcrView @JvmOverloads constructor(
 
     fun clear() {
         resetRegion()
+        dropHeld()
         captureAnimator?.cancel()
         captureAnimator = null
         overlayAnimator?.cancel()
@@ -288,6 +315,13 @@ class SelectableOcrView @JvmOverloads constructor(
     }
 
     fun hasSelection() = selStart != -1
+
+    val selectedLines: Set<Int>?
+        get() {
+            val r = result ?: return null
+            if (selStart == -1) return null
+            return (selStart..selEnd).mapTo(HashSet()) { r.words[it].lineId }
+        }
 
     val selectedText: String?
         get() {
@@ -500,12 +534,15 @@ class SelectableOcrView @JvmOverloads constructor(
             post { if (captureProgress < 1f) animateCaptureTo(1f, EMPHASIZED_DECELERATE) }
         }
 
+        if (heldAlpha > 0f) drawHeld(canvas)
+
         if (regionDrawing) {
             drawRegion(canvas)
             return
         }
 
         val r = result ?: return
+        val layer = canvas.saveLayerAlpha(null, (captureProgress * 255).toInt())
         drawCodes(canvas)
         val t = drawnTranslations
         val colors = overlayColors
@@ -514,6 +551,7 @@ class SelectableOcrView @JvmOverloads constructor(
             drawTranslations(canvas, r, t, colors, styles)
             if (selStart != -1) drawSelection(canvas, r)
         } else if (selStart == -1) drawHints(canvas, r) else drawSelection(canvas, r)
+        canvas.restoreToCount(layer)
     }
 
     private fun drawRegion(canvas: Canvas) {
@@ -521,7 +559,7 @@ class SelectableOcrView @JvmOverloads constructor(
         val h = height.toFloat()
         val f = regionFinish
         val out = if (f < 0f) 0f else ((f - 0.55f) / 0.45f).coerceIn(0f, 1f)
-        regionDimPaint.alpha = (REGION_DIM_ALPHA * regionDim * (1f - out)).toInt()
+        regionDimPaint.alpha = (REGION_DIM_ALPHA * regionDim).toInt()
         canvas.drawRect(0f, 0f, w, h, regionDimPaint)
         regionDimPaint.alpha = REGION_DIM_ALPHA
         regionPath.computeBounds(regionBounds, true)
@@ -529,7 +567,7 @@ class SelectableOcrView @JvmOverloads constructor(
 
         if (f >= 0f) {
             canvas.save()
-            canvas.clipPath(regionClosed)
+            canvas.clipPath(heldRectPath())
             bitmap?.let { canvas.drawBitmap(it, imageMatrix, bitmapPaint) }
             val band = b.width() * 0.6f + dp(40f)
             val x = b.left - band + (b.width() + band * 2) * EMPHASIZED_DECELERATE.getInterpolation(min(1f, f / 0.8f))
@@ -552,6 +590,7 @@ class SelectableOcrView @JvmOverloads constructor(
             regionStroke.alpha = (alpha * fade).toInt()
             canvas.drawPath(if (f >= 0f) regionClosed else regionPath, regionStroke)
         }
+        if (f >= 0f) drawHeldRect(canvas, 1f - fade)
         if (f < 0f) {
             val r = dp(22f)
             tipPaint.shader = android.graphics.RadialGradient(
@@ -590,6 +629,7 @@ class SelectableOcrView @JvmOverloads constructor(
         val region = bitmapRegion(regionBounds) ?: return resetRegion()
         regionClosed.set(regionPath)
         regionClosed.close()
+        heldBounds.set(region)
         performHapticFeedback(
             if (Build.VERSION.SDK_INT >= 30) HapticFeedbackConstants.CONFIRM else HapticFeedbackConstants.CONTEXT_CLICK
         )
@@ -608,6 +648,7 @@ class SelectableOcrView @JvmOverloads constructor(
                 override fun onAnimationEnd(animation: Animator) {
                     if (cancelled) return
                     finishAnimator = null
+                    heldAlpha = regionDim
                     resetRegion()
                     listener?.onRegionSelected(region)
                 }
@@ -631,6 +672,92 @@ class SelectableOcrView @JvmOverloads constructor(
             MotionEvent.ACTION_CANCEL -> resetRegion()
         }
         invalidate()
+    }
+
+    fun focusRegion(visibleBottom: Float) {
+        val b = heldBounds
+        if (b.isEmpty) return
+        val availW = width.toFloat()
+        val availH = visibleBottom - topInset
+        val scale = min(min(availW / b.width(), availH / b.height()) * REGION_FOCUS_FILL, fitScale * MAX_ZOOM)
+        val target = Matrix()
+        target.setScale(scale, scale)
+        target.postTranslate(availW / 2f - b.centerX() * scale, topInset + availH / 2f - b.centerY() * scale)
+        animateMatrixTo(target)
+    }
+
+    fun releaseRegion() {
+        val from = Matrix(imageMatrix)
+        resetFit()
+        val rest = Matrix(imageMatrix)
+        imageMatrix.set(from)
+        syncInverse()
+        animateMatrixTo(rest)
+        ValueAnimator.ofFloat(heldAlpha, 0f).apply {
+            duration = REGION_FOCUS_MS
+            interpolator = EMPHASIZED_ACCELERATE
+            addUpdateListener {
+                heldAlpha = it.animatedValue as Float
+                invalidate()
+            }
+            start()
+        }
+    }
+
+    private fun animateMatrixTo(target: Matrix) {
+        val from = FloatArray(9).also { imageMatrix.getValues(it) }
+        val to = FloatArray(9).also { target.getValues(it) }
+        val now = FloatArray(9)
+        matrixAnimator?.cancel()
+        matrixAnimator = ValueAnimator.ofFloat(0f, 1f).apply {
+            duration = REGION_FOCUS_MS
+            interpolator = EMPHASIZED_DECELERATE
+            addUpdateListener {
+                val f = it.animatedValue as Float
+                for (i in 0..8) now[i] = from[i] + (to[i] - from[i]) * f
+                imageMatrix.setValues(now)
+                currentScale = now[Matrix.MSCALE_X]
+                syncInverse()
+                invalidate()
+            }
+            start()
+        }
+    }
+
+    private fun dropHeld() {
+        matrixAnimator?.cancel()
+        heldAlpha = 0f
+        heldBounds.setEmpty()
+    }
+
+    private fun heldRectPath(): Path {
+        tmpRect.set(heldBounds)
+        imageMatrix.mapRect(tmpRect)
+        heldRect.rewind()
+        heldRect.addRoundRect(tmpRect, dp(REGION_RECT_CORNER_DP), dp(REGION_RECT_CORNER_DP), Path.Direction.CW)
+        return heldRect
+    }
+
+    private fun drawHeld(canvas: Canvas) {
+        canvas.save()
+        canvas.clipOutPath(heldRectPath())
+        regionDimPaint.alpha = (REGION_DIM_ALPHA * heldAlpha).toInt()
+        canvas.drawPaint(regionDimPaint)
+        regionDimPaint.alpha = REGION_DIM_ALPHA
+        canvas.restore()
+        drawHeldRect(canvas, heldAlpha)
+    }
+
+    private fun drawHeldRect(canvas: Canvas, strength: Float) {
+        val path = heldRectPath()
+        sweepMatrix.setRotate(regionPhase * 360f)
+        sweepMatrix.postTranslate(tmpRect.centerX(), tmpRect.centerY())
+        regionSweep.setLocalMatrix(sweepMatrix)
+        for ((width, alpha) in REGION_GLOW) {
+            regionStroke.strokeWidth = dp(width)
+            regionStroke.alpha = (alpha * strength).toInt()
+            canvas.drawPath(path, regionStroke)
+        }
     }
 
     private fun bitmapRegion(viewBox: RectF): Rect? {
@@ -687,8 +814,18 @@ class SelectableOcrView @JvmOverloads constructor(
             val fm = overlayTextPaint.fontMetrics
             val baseline = box.centerY() - (fm.ascent + fm.descent) / 2f
             val rtl = isRtl(text)
-            overlayTextPaint.textAlign = if (rtl) Paint.Align.RIGHT else Paint.Align.LEFT
-            canvas.drawText(text, if (rtl) box.right else box.left, baseline, overlayTextPaint)
+            val centered = isCentered(listOf(box))
+            overlayTextPaint.textAlign = when {
+                centered -> Paint.Align.CENTER
+                rtl -> Paint.Align.RIGHT
+                else -> Paint.Align.LEFT
+            }
+            val x = when {
+                centered -> box.centerX()
+                rtl -> box.right
+                else -> box.left
+            }
+            canvas.drawText(text, x, baseline, overlayTextPaint)
         }
         canvas.restore()
     }
@@ -710,10 +847,11 @@ class SelectableOcrView @JvmOverloads constructor(
             val box = RectF(r.lineBoxes[ids[0]]).apply { ids.forEach { union(r.lineBoxes[it]) } }
             val width = box.width().toInt()
             if (width <= 0) return@mapNotNull null
-            val heights = ids.map { r.lineBoxes[it].height() }.sorted()
-            val start = heights[heights.size / 2] * 0.75f
+            val sizes = ids.map { fontSize(r.lineTexts[it], r.lineBoxes[it].height()) }.sorted()
+            val start = sizes[sizes.size / 2]
+            val align = if (isCentered(ids.map { r.lineBoxes[it] })) Layout.Alignment.ALIGN_CENTER else Layout.Alignment.ALIGN_NORMAL
             val paint = TextPaint(overlayTextPaint).apply {
-                color = colors[ids[0]].second
+                color = ids.groupingBy { colors[it].second }.eachCount().maxBy { it.value }.key
                 textScaleX = 1f
                 textAlign = Paint.Align.LEFT
             }
@@ -722,7 +860,7 @@ class SelectableOcrView @JvmOverloads constructor(
             while (true) {
                 paint.textSize = size
                 layout = StaticLayout.Builder.obtain(block.text, 0, block.text.length, paint, width)
-                    .setAlignment(Layout.Alignment.ALIGN_NORMAL)
+                    .setAlignment(align)
                     .setIncludePad(false)
                     .setBreakStrategy(Layout.BREAK_STRATEGY_HIGH_QUALITY)
                     .setHyphenationFrequency(Layout.HYPHENATION_FREQUENCY_NORMAL)
@@ -738,9 +876,10 @@ class SelectableOcrView @JvmOverloads constructor(
     private fun computeOverlayStyles(texts: List<String?>): List<Pair<Float, Float>> {
         val r = result ?: return emptyList()
         val paint = Paint(overlayTextPaint)
+        val bases = r.lineBoxes.mapIndexed { i, box -> fontSize(r.lineTexts[i], box.height()) }
         val sizes = r.lineBoxes.mapIndexed { i, box ->
             val text = texts.getOrNull(i)
-            val base = box.height() * 0.8f
+            val base = bases[i]
             if (text.isNullOrEmpty()) return@mapIndexed Float.MAX_VALUE
             paint.textSize = base
             val w = paint.measureText(text)
@@ -754,11 +893,25 @@ class SelectableOcrView @JvmOverloads constructor(
         return r.lineBoxes.mapIndexed { i, box ->
             val text = texts.getOrNull(i)
             if (text.isNullOrEmpty()) return@mapIndexed 0f to 1f
-            val size = min(blockSize.getValue(r.lineBlocks[i]), box.height() * 0.8f)
+            val size = min(blockSize.getValue(r.lineBlocks[i]), bases[i])
             paint.textSize = size
             val w = paint.measureText(text)
             size to if (w > box.width()) max(box.width() / w, MIN_TEXT_SCALE_X) else 1f
         }
+    }
+
+    private fun fontSize(text: String, boxHeight: Float): Float {
+        sizePaint.textSize = SIZE_PROBE
+        sizePaint.getTextBounds(text, 0, text.length, sizeBounds)
+        return if (sizeBounds.height() > 0) boxHeight * SIZE_PROBE / sizeBounds.height() else boxHeight * 0.8f
+    }
+
+    private fun isCentered(boxes: List<RectF>): Boolean {
+        val w = bitmap?.width ?: return false
+        val tolerance = w * CENTER_TOLERANCE
+        if (boxes.maxOf { it.centerX() } - boxes.minOf { it.centerX() } > tolerance) return false
+        if (boxes.size > 1) return boxes.maxOf { it.left } - boxes.minOf { it.left } > tolerance
+        return abs(boxes[0].centerX() - w / 2f) < tolerance
     }
 
     private fun fadeOverlayTo(target: Float) {
@@ -803,10 +956,29 @@ class SelectableOcrView @JvmOverloads constructor(
             src.copy(Bitmap.Config.ARGB_8888, false) else src
         return r.lineBoxes.map { box ->
             val bg = borderColor(bmp, box)
-            val luminance = 0.299 * Color.red(bg) + 0.587 * Color.green(bg) + 0.114 * Color.blue(bg)
-            bg to if (luminance > 140) 0xFF202124.toInt() else Color.WHITE
+            bg to inkColor(bmp, box, bg)
         }.also { if (bmp !== src) bmp.recycle() }
     }
+
+    private fun inkColor(bmp: Bitmap, box: RectF, bg: Int): Int {
+        val left = box.left.toInt().coerceIn(0, bmp.width - 1)
+        val right = box.right.toInt().coerceIn(0, bmp.width - 1)
+        val top = box.top.toInt().coerceIn(0, bmp.height - 1)
+        val bottom = box.bottom.toInt().coerceIn(0, bmp.height - 1)
+        val far = ArrayList<Int>()
+        for (y in top..bottom step max(1, (bottom - top) / 12)) {
+            for (x in left..right step max(1, (right - left) / 64)) {
+                val c = bmp.getPixel(x, y)
+                if (colorDistance(c, bg) > INK_MIN_DISTANCE) far.add(c)
+            }
+        }
+        val bucket = far.groupBy { (Color.red(it) shr 5 shl 10) or (Color.green(it) shr 5 shl 5) or (Color.blue(it) shr 5) }
+            .values.maxByOrNull { it.size } ?: return if (ColorUtils.calculateLuminance(bg) > 0.5) Color.BLACK else Color.WHITE
+        return Color.rgb(bucket.sumOf { Color.red(it) } / bucket.size, bucket.sumOf { Color.green(it) } / bucket.size, bucket.sumOf { Color.blue(it) } / bucket.size)
+    }
+
+    private fun colorDistance(a: Int, b: Int): Int =
+        abs(Color.red(a) - Color.red(b)) + abs(Color.green(a) - Color.green(b)) + abs(Color.blue(a) - Color.blue(b))
 
     private fun borderColor(bmp: Bitmap, box: RectF): Int {
         val margin = max(2f, box.height() * 0.15f)
@@ -954,7 +1126,9 @@ class SelectableOcrView @JvmOverloads constructor(
                     performHapticFeedback(HapticFeedbackConstants.LONG_PRESS)
                     notifySelection()
                     invalidate()
+                    return
                 }
+                if (bitmap != null) startPicking(e.x, e.y)
             }
         })
 
@@ -967,10 +1141,19 @@ class SelectableOcrView @JvmOverloads constructor(
     @SuppressLint("ClickableViewAccessibility")
     override fun onTouchEvent(event: MotionEvent): Boolean {
         if (isAnimatingCapture || regionFinish >= 0f) return true
+        if (colorPicking && event.actionMasked == MotionEvent.ACTION_DOWN && bitmap != null) {
+            startPicking(event.x, event.y)
+            return true
+        }
+        if (picking) {
+            onPickTouch(event)
+            return true
+        }
         when (event.actionMasked) {
             MotionEvent.ACTION_DOWN -> {
                 pinched = false
                 zoomAnimator?.cancel()
+                matrixAnimator?.cancel()
             }
             MotionEvent.ACTION_POINTER_DOWN -> pinched = true
         }
@@ -1058,6 +1241,88 @@ class SelectableOcrView @JvmOverloads constructor(
         }
     }
 
+    private fun onPickTouch(event: MotionEvent) {
+        when (event.actionMasked) {
+            MotionEvent.ACTION_MOVE -> pickAt(event.x, event.y)
+            MotionEvent.ACTION_UP -> {
+                picking = false
+                fadeLoupeTo(0f)
+                performHapticFeedback(HapticFeedbackConstants.CONTEXT_CLICK)
+                listener?.onColorPicked(pickColor)
+            }
+            MotionEvent.ACTION_CANCEL, MotionEvent.ACTION_POINTER_DOWN -> {
+                picking = false
+                fadeLoupeTo(0f)
+            }
+        }
+    }
+
+    private fun startPicking(x: Float, y: Float) {
+        picking = true
+        parent?.requestDisallowInterceptTouchEvent(true)
+        performHapticFeedback(HapticFeedbackConstants.LONG_PRESS)
+        pickAt(x, y)
+        fadeLoupeTo(1f)
+    }
+
+    private fun pickAt(x: Float, y: Float) {
+        val bmp = bitmap ?: return
+        val p = toBitmapSpace(x, y)
+        val color = bmp.getPixel(p[0].toInt().coerceIn(0, bmp.width - 1), p[1].toInt().coerceIn(0, bmp.height - 1))
+        if (color != pickColor) performHapticFeedback(HapticFeedbackConstants.CLOCK_TICK)
+        pickColor = color
+        pickX = x
+        pickY = y
+        invalidate()
+    }
+
+    private fun fadeLoupeTo(target: Float) {
+        loupeAnimator?.cancel()
+        loupeAnimator = ValueAnimator.ofFloat(loupeAlpha, target).apply {
+            duration = LOUPE_FADE_MS
+            interpolator = if (target > 0f) EMPHASIZED_DECELERATE else EMPHASIZED_ACCELERATE
+            addUpdateListener {
+                loupeAlpha = it.animatedValue as Float
+                invalidate()
+            }
+            start()
+        }
+    }
+
+    override fun onDrawForeground(canvas: Canvas) {
+        super.onDrawForeground(canvas)
+        val bmp = bitmap ?: return
+        if (loupeAlpha <= 0f) return
+        val r = dp(LOUPE_RADIUS_DP)
+        val gap = r + dp(40f)
+        val cx = pickX.coerceIn(r, width - r)
+        val cy = if (pickY - gap - r >= 0f) pickY - gap else pickY + gap
+        val grow = 0.6f + 0.4f * loupeAlpha
+        canvas.save()
+        canvas.scale(grow, grow, pickX, pickY)
+        canvas.saveLayerAlpha(null, (loupeAlpha * 255).toInt())
+        loupePath.rewind()
+        loupePath.addCircle(cx, cy, r, Path.Direction.CW)
+        canvas.save()
+        canvas.clipPath(loupePath)
+        loupeMatrix.set(imageMatrix)
+        loupeMatrix.postScale(LOUPE_ZOOM, LOUPE_ZOOM, pickX, pickY)
+        loupeMatrix.postTranslate(cx - pickX, cy - pickY)
+        canvas.drawBitmap(bmp, loupeMatrix, loupeBitmapPaint)
+        canvas.restore()
+        val ink = if (ColorUtils.calculateLuminance(pickColor) > 0.5) Color.BLACK else Color.WHITE
+        loupeRing.color = ink
+        loupeRing.strokeWidth = dp(1.5f)
+        canvas.drawCircle(cx, cy, dp(5f), loupeRing)
+        loupeRing.color = pickColor
+        loupeRing.strokeWidth = dp(8f)
+        canvas.drawCircle(cx, cy, r, loupeRing)
+        loupeOutline.strokeWidth = dp(1f)
+        canvas.drawCircle(cx, cy, r + dp(4f), loupeOutline)
+        canvas.restore()
+        canvas.restore()
+    }
+
     private fun toBitmapSpace(x: Float, y: Float): FloatArray =
         floatArrayOf(x, y).also { inverseMatrix.mapPoints(it) }
 
@@ -1099,15 +1364,7 @@ class SelectableOcrView @JvmOverloads constructor(
     }
 
     private fun notifySelection() {
-        val r = result
-        if (r == null || selStart == -1) {
-            listener?.onSelectionChanged(null, null)
-            return
-        }
-        val anchor = RectF(r.words[selStart].box)
-        for (i in selStart..selEnd) anchor.union(r.words[i].box)
-        imageMatrix.mapRect(anchor)
-        listener?.onSelectionChanged(selectedText, anchor)
+        listener?.onSelectionChanged(selectedText)
     }
 
     companion object {
@@ -1119,6 +1376,9 @@ class SelectableOcrView @JvmOverloads constructor(
         private const val MIN_REGION_DP = 24f
         private const val REGION_SWEEP_MS = 1600L
         private const val REGION_FINISH_MS = 650L
+        private const val REGION_FOCUS_MS = 650L
+        private const val REGION_FOCUS_FILL = 0.85f
+        private const val REGION_RECT_CORNER_DP = 12f
         private const val REGION_DIM_STEP = 0.08f
         private val REGION_COLORS = intArrayOf(
             0xFF4285F4.toInt(), 0xFFA142F4.toInt(), 0xFFEA4335.toInt(),
@@ -1145,9 +1405,16 @@ class SelectableOcrView @JvmOverloads constructor(
         private const val OVERLAY_FADE_MS = 180f
 
         private const val MIN_TEXT_SHRINK = 0.6f
+        private const val SIZE_PROBE = 100f
+        private const val CENTER_TOLERANCE = 0.03f
+        private const val INK_MIN_DISTANCE = 120
         private const val MIN_TEXT_SCALE_X = 0.7f
 
         private const val CAPTURE_FIT_FRACTION = 0.87f
         private const val PREVIEW_CORNER_RADIUS_DP = 24f
+
+        private const val LOUPE_RADIUS_DP = 56f
+        private const val LOUPE_ZOOM = 6f
+        private const val LOUPE_FADE_MS = 200L
     }
 }

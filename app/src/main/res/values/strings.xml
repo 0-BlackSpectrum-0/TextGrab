@@ -16,10 +16,8 @@
 
     <string name="back">Back</string>
     <string name="copy">Copy</string>
-    <string name="copy_all">Copy all text</string>
     <string name="copied">Copied to clipboard</string>
     <string name="share">Share</string>
-    <string name="select_all">Select all</string>
     <string name="select_all_short">All</string>
     <string name="search_web">Search the web</string>
     <string name="view_as_text">View as text</string>
@@ -65,7 +63,7 @@
     <string name="engine_title">Translation engine</string>
     <string name="engine_hint">Choose what does the translating. The built-in engine runs on this device; the others send the recognized text to a service you configure with your own API key.</string>
     <string name="engine_on_device">On-device (ML Kit)</string>
-    <string name="engine_on_device_summary">Free, private, works offline. Translates sentence by sentence.</string>
+    <string name="engine_on_device_summary">Free, private, works offline. Translates sentence by sentence. May not translate as well as the cloud engines.</string>
     <string name="engine_deepl">DeepL</string>
     <string name="engine_deepl_summary">Natural wording, strong on European languages. Needs a DeepL API key.</string>
     <string name="engine_google">Google Cloud Translation</string>
@@ -106,9 +104,7 @@
     <string name="projection_stop">Stop</string>
     <string name="region_search_text">Search text</string>
     <string name="region_search_image">Search with %1$s</string>
-    <string name="region_search_with">Search with</string>
     <string name="region_search_image_any">Search image</string>
-    <string name="region_preview">Selected region</string>
     <string name="save">Save</string>
     <string name="region_saved">Saved to Pictures</string>
     <string name="region_save_failed">Could not save the image</string>
@@ -116,4 +112,6 @@
     <string name="donate">Buy me a coffee</string>
     <string name="donate_summary">Help keep TextGrab free and ad-free</string>
     <string name="buymeacoffee_url" translatable="false">https://buymeacoffee.com/ahmetcanarslan</string>
+    <string name="color_tap_to_copy">Tap to copy</string>
+    <string name="color_pick">Pick color</string>
 </resources>

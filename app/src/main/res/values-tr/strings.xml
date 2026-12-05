@@ -15,10 +15,8 @@
 
     <string name="back">Geri</string>
     <string name="copy">Kopyala</string>
-    <string name="copy_all">Tüm metni kopyala</string>
     <string name="copied">Panoya kopyalandı</string>
     <string name="share">Paylaş</string>
-    <string name="select_all">Tümünü seç</string>
     <string name="select_all_short">Tümü</string>
     <string name="search_web">Web\'de ara</string>
     <string name="view_as_text">Metin olarak göster</string>
@@ -64,7 +62,7 @@
     <string name="engine_title">Çeviri motoru</string>
     <string name="engine_hint">Çeviriyi neyin yapacağını seçin. Yerleşik motor bu cihazda çalışır; diğerleri tanınan metni, kendi API anahtarınızla yapılandırdığınız bir servise gönderir.</string>
     <string name="engine_on_device">Cihaz içi (ML Kit)</string>
-    <string name="engine_on_device_summary">Ücretsiz, gizli, çevrimdışı çalışır. Cümle cümle çevirir.</string>
+    <string name="engine_on_device_summary">Ücretsiz, gizli, çevrimdışı çalışır. Cümle cümle çevirir. Bulut motorları kadar iyi sonuç vermeyebilir.</string>
     <string name="engine_deepl">DeepL</string>
     <string name="engine_deepl_summary">Doğal ifadeler, Avrupa dillerinde güçlü. DeepL API anahtarı gerekir.</string>
     <string name="engine_google">Google Cloud Translation</string>
@@ -105,13 +103,13 @@
     <string name="projection_stop">Durdur</string>
     <string name="region_search_text">Metni ara</string>
     <string name="region_search_image">%1$s ile ara</string>
-    <string name="region_search_with">Şununla ara</string>
     <string name="region_search_image_any">Görseli ara</string>
-    <string name="region_preview">Seçilen alan</string>
     <string name="save">Kaydet</string>
     <string name="region_saved">Resimler klasörüne kaydedildi</string>
     <string name="region_save_failed">Görsel kaydedilemedi</string>
     <string name="section_support">Destek</string>
     <string name="donate">Bana bir kahve ısmarla</string>
     <string name="donate_summary">TextGrab\'ın ücretsiz ve reklamsız kalmasına destek ol</string>
+    <string name="color_tap_to_copy">Kopyalamak için dokun</string>
+    <string name="color_pick">Renk seç</string>
 </resources>
