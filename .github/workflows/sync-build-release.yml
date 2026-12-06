@@ -1,15 +1,15 @@
-name: Sync upstream, build and release (arm64)
+name: Mirror upstream release (arm64)
 
 # Put this file in YOUR FORK at .github/workflows/sync-build-release.yml
 #
-# Once a day it:
-#   1. finds the latest AhmetCanArslan/TextGrab main commit (and tries to sync your fork)
-#   2. builds that commit directly (release APK, no secrets available to the build)
-#   3. signs the arm64-v8a APK with YOUR key (separate job, no Gradle run)
-#   4. publishes a GitHub release with the APK, its SHA-256 and a build attestation
+# Once a day it checks AhmetCanArslan/TextGrab for a new published release. Only when
+# upstream has a release your fork doesn't have yet does it:
+#   1. build that release's tagged commit (no secrets available to the build)
+#   2. sign the arm64-v8a APK with YOUR key (separate job, no Gradle run)
+#   3. publish a release in your fork with the same tag, the same title and upstream's
+#      release notes copied word for word, plus the APK, its SHA-256 and a build attestation
 #
-# It skips only if YOUR fork already has a release for that exact upstream commit.
-# Upstream's own releases are never looked at.
+# Plain commits to upstream never trigger a release. Drafts and pre-releases are ignored.
 
 on:
   schedule:
@@ -17,7 +17,7 @@ on:
   workflow_dispatch:
     inputs:
       force:
-        description: "Rebuild and re-release even if this upstream commit already has a release"
+        description: "Rebuild and re-release the latest upstream release even if your fork already has it"
         type: boolean
         default: false
 
@@ -25,7 +25,7 @@ permissions:
   contents: read
 
 concurrency:
-  group: sync-build-release
+  group: mirror-upstream-release
   cancel-in-progress: false
 
 env:
@@ -33,39 +33,43 @@ env:
   UPSTREAM_BRANCH: main
 
 jobs:
-  sync:
-    name: Find latest upstream commit
+  check:
+    name: Check for a new upstream release
     runs-on: ubuntu-latest
     permissions:
-      contents: write # only used for the best-effort fork sync below
+      contents: write # fork sync and deleting a release on forced re-runs
     outputs:
-      sha: ${{ steps.find.outputs.sha }}
       tag: ${{ steps.find.outputs.tag }}
+      sha: ${{ steps.find.outputs.sha }}
       build: ${{ steps.find.outputs.build }}
     steps:
-      - name: Look up upstream and check your fork's releases
+      - name: Find upstream's latest release and compare with your fork
         id: find
         env:
           GH_TOKEN: ${{ github.token }}
           FORCE: ${{ inputs.force }}
         run: |
           set -euo pipefail
-          sha="$(git ls-remote "https://github.com/${UPSTREAM_REPO}.git" "refs/heads/${UPSTREAM_BRANCH}" | cut -f1)"
-          [ -n "$sha" ] || { echo "::error::Could not read upstream ${UPSTREAM_BRANCH}"; exit 1; }
-          tag="build-${sha:0:12}"
+          tag="$(gh api "repos/${UPSTREAM_REPO}/releases/latest" --jq .tag_name)"
+          [ -n "$tag" ] || { echo "::error::Upstream has no published release"; exit 1; }
+          # The tag ends up in file names, so refuse anything unusual.
+          [[ "$tag" =~ ^[A-Za-z0-9._-]+$ ]] || { echo "::error::Unexpected upstream tag name, stopping"; exit 1; }
+          sha="$(gh api "repos/${UPSTREAM_REPO}/commits/${tag}" --jq .sha)"
+          [[ "$sha" =~ ^[0-9a-f]{40}$ ]] || { echo "::error::Could not resolve tag ${tag} to a commit"; exit 1; }
+
           build=true
-          # Only releases in YOUR fork are checked, never upstream's.
+          # Only releases in YOUR fork are checked, never upstream's APKs.
           if gh release view "$tag" --repo "$GITHUB_REPOSITORY" >/dev/null 2>&1; then
             if [ "${FORCE:-false}" = "true" ]; then
-              gh release delete "$tag" --repo "$GITHUB_REPOSITORY" --cleanup-tag --yes
+              gh release delete "$tag" --repo "$GITHUB_REPOSITORY" --yes
             else
               build=false
               echo "Your fork already has release $tag, nothing to do."
             fi
           fi
           {
-            echo "sha=$sha"
             echo "tag=$tag"
+            echo "sha=$sha"
             echo "build=$build"
           } >> "$GITHUB_OUTPUT"
 
@@ -79,8 +83,8 @@ jobs:
 
   build:
     name: Build unsigned APK
-    needs: sync
-    if: needs.sync.outputs.build == 'true'
+    needs: check
+    if: needs.check.outputs.build == 'true'
     runs-on: ubuntu-latest
     permissions:
       contents: read # no write token and no signing secrets while upstream code runs
@@ -89,14 +93,16 @@ jobs:
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
-          repository: ${{ env.UPSTREAM_REPO }} # build upstream's code directly
-          ref: ${{ needs.sync.outputs.sha }}
+          repository: ${{ env.UPSTREAM_REPO }} # build upstream's released code directly
+          ref: ${{ needs.check.outputs.sha }}
           persist-credentials: false
 
       - uses: actions/setup-java@d1374f8ac74474200d16ef8ecee22c7ae7a51880 # v6.3.0
         with:
           distribution: temurin
-          java-version: "25" # gradle/gradle-daemon-jvm.properties asks for 25
+          # Newer upstream versions ask for JDK 25 in gradle/gradle-daemon-jvm.properties.
+          # If a build fails with a Java version error, change this number to match it.
+          java-version: "25"
           cache: gradle
 
       - name: Build release APKs
@@ -125,7 +131,7 @@ jobs:
 
   release:
     name: Sign and publish
-    needs: [sync, build]
+    needs: [check, build]
     runs-on: ubuntu-latest
     permissions:
       contents: write # create the release
@@ -144,8 +150,7 @@ jobs:
           KEYSTORE_PASSWORD: ${{ secrets.KEYSTORE_PASSWORD }}
           KEY_ALIAS: ${{ secrets.KEY_ALIAS }}
           KEY_PASSWORD: ${{ secrets.KEY_PASSWORD }}
-          VERSION: ${{ needs.build.outputs.version }}
-          SHA: ${{ needs.sync.outputs.sha }}
+          TAG: ${{ needs.check.outputs.tag }}
         run: |
           set -euo pipefail
           for v in KEYSTORE_BASE64 KEYSTORE_PASSWORD KEY_ALIAS KEY_PASSWORD; do
@@ -155,7 +160,7 @@ jobs:
           ks="${RUNNER_TEMP}/release.jks"
           printf '%s' "$KEYSTORE_BASE64" | base64 -d > "$ks"
 
-          out="TextGrab-${VERSION}-${SHA:0:7}-arm64-v8a.apk"
+          out="TextGrab-${TAG}-arm64-v8a.apk"
           "$apksigner" sign --ks "$ks" --ks-key-alias "$KEY_ALIAS" \
             --ks-pass env:KEYSTORE_PASSWORD --key-pass env:KEY_PASSWORD \
             --out "$out" in/unsigned.apk
@@ -172,26 +177,39 @@ jobs:
         with:
           subject-path: ${{ steps.sign.outputs.apk }}
 
-      - name: Create release
+      - name: Create release with upstream's notes
         env:
           GH_TOKEN: ${{ github.token }}
-          TAG: ${{ needs.sync.outputs.tag }}
-          SHA: ${{ needs.sync.outputs.sha }}
+          TAG: ${{ needs.check.outputs.tag }}
+          SHA: ${{ needs.check.outputs.sha }}
           VERSION: ${{ needs.build.outputs.version }}
           APK: ${{ steps.sign.outputs.apk }}
           SHA256: ${{ steps.sign.outputs.sha256 }}
         run: |
           set -euo pipefail
-          cat > notes.md <<EOF
-          Automated build of [${UPSTREAM_REPO}@${SHA:0:12}](https://github.com/${UPSTREAM_REPO}/commit/${SHA}) (app version ${VERSION}), arm64-v8a only.
+          # Upstream's text is copied to files, never pasted into shell code.
+          gh release view "$TAG" --repo "$UPSTREAM_REPO" --json body --jq '.body // ""' > upstream-notes.md
+          title="$(gh release view "$TAG" --repo "$UPSTREAM_REPO" --json name --jq '.name // ""')"
+          [ -n "$title" ] || title="$TAG"
 
-          SHA-256 of \`${APK}\`:
-          \`${SHA256}\`
+          {
+            cat upstream-notes.md
+            printf '\n\n---\n'
+            printf 'Copied from upstream release [%s](https://github.com/%s/releases/tag/%s), built from commit [%s](https://github.com/%s/commit/%s) (app version %s), arm64-v8a only.\n\n' \
+              "$TAG" "$UPSTREAM_REPO" "$TAG" "${SHA:0:12}" "$UPSTREAM_REPO" "$SHA" "$VERSION"
+            printf 'SHA-256 of `%s`:\n`%s`\n\n' "$APK" "$SHA256"
+            printf 'Built by workflow run %s/%s/actions/runs/%s\n' "$GITHUB_SERVER_URL" "$GITHUB_REPOSITORY" "$GITHUB_RUN_ID"
+            printf 'Verify with: `gh attestation verify %s --repo %s`\n' "$APK" "$GITHUB_REPOSITORY"
+          } > notes.md
 
-          Built by workflow run ${GITHUB_SERVER_URL}/${GITHUB_REPOSITORY}/actions/runs/${GITHUB_RUN_ID}
-          Verify with: \`gh attestation verify ${APK} --repo ${GITHUB_REPOSITORY}\`
-          EOF
+          # Best effort: point the tag at the built upstream commit instead of your main.
+          # If your fork already has this tag, it is left alone.
+          if ! gh api "repos/${GITHUB_REPOSITORY}/git/ref/tags/${TAG}" >/dev/null 2>&1; then
+            gh api -X POST "repos/${GITHUB_REPOSITORY}/git/refs" -f "ref=refs/tags/${TAG}" -f "sha=${SHA}" >/dev/null \
+              || echo "::notice::Could not create the tag at the upstream commit, GitHub will tag your main instead."
+          fi
+
           gh release create "$TAG" "$APK" "$APK.sha256" \
             --repo "$GITHUB_REPOSITORY" \
-            --title "TextGrab ${VERSION} (${SHA:0:7})" \
+            --title "$title" \
             --notes-file notes.md
