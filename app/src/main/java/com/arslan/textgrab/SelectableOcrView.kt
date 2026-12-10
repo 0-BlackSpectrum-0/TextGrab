@@ -60,6 +60,7 @@ class SelectableOcrView @JvmOverloads constructor(
     private val heldRect = Path()
     private val heldBounds = RectF()
     private var heldAlpha = 0f
+    private var heldEdges = 0
     private class HeldObject(
         val cutout: Bitmap, val at: Point,
         val shadow: Bitmap, val shadowAt: Point,
@@ -249,6 +250,10 @@ class SelectableOcrView @JvmOverloads constructor(
         )
     }
     private val bitmapPaint = Paint(Paint.FILTER_BITMAP_FLAG)
+    private val edgeHandlePaint = Paint(Paint.ANTI_ALIAS_FLAG).apply {
+        color = Color.WHITE
+        setShadowLayer(dp(2f), 0f, 0f, Color.argb(90, 0, 0, 0))
+    }
     private val regionDimPaint = Paint().apply { color = Color.argb(REGION_DIM_ALPHA, 0, 0, 0) }
     private val regionSweep = android.graphics.SweepGradient(0f, 0f, REGION_COLORS, null)
     private val sweepMatrix = Matrix()
@@ -706,15 +711,16 @@ class SelectableOcrView @JvmOverloads constructor(
         invalidate()
     }
 
-    fun focusRegion(visibleBottom: Float) {
+    fun focusRegion(visible: RectF) {
         val b = heldBounds
-        if (b.isEmpty) return
-        val availW = width.toFloat()
-        val availH = visibleBottom - topInset
+        val top = max(visible.top, topInset)
+        val availW = visible.width()
+        val availH = visible.bottom - top
+        if (b.isEmpty || availW <= 0f || availH <= 0f) return
         val scale = min(min(availW / b.width(), availH / b.height()) * REGION_FOCUS_FILL, fitScale * MAX_ZOOM)
         val target = Matrix()
         target.setScale(scale, scale)
-        target.postTranslate(availW / 2f - b.centerX() * scale, topInset + availH / 2f - b.centerY() * scale)
+        target.postTranslate(visible.centerX() - b.centerX() * scale, top + availH / 2f - b.centerY() * scale)
         animateMatrixTo(target)
     }
 
@@ -870,6 +876,51 @@ class SelectableOcrView @JvmOverloads constructor(
         }
     }
 
+    fun grabEdge(x: Float, y: Float): Boolean {
+        if (heldAlpha <= 0f || heldBounds.isEmpty) return false
+        tmpRect.set(heldBounds)
+        imageMatrix.mapRect(tmpRect)
+        val t = dp(EDGE_GRAB_DP)
+        val r = tmpRect
+        if (x < r.left - t || x > r.right + t || y < r.top - t || y > r.bottom + t) return false
+        val horizontal = when {
+            abs(x - r.left) < t && abs(x - r.left) <= abs(x - r.right) -> EDGE_LEFT
+            abs(x - r.right) < t -> EDGE_RIGHT
+            else -> 0
+        }
+        val vertical = when {
+            abs(y - r.top) < t && abs(y - r.top) <= abs(y - r.bottom) -> EDGE_TOP
+            abs(y - r.bottom) < t -> EDGE_BOTTOM
+            else -> 0
+        }
+        heldEdges = horizontal or vertical
+        if (heldEdges == 0) return false
+        objects = emptyList()
+        performHapticFeedback(HapticFeedbackConstants.CLOCK_TICK)
+        invalidate()
+        return true
+    }
+
+    fun dragEdge(x: Float, y: Float) {
+        val bmp = bitmap ?: return
+        val p = floatArrayOf(x, y).also { inverseMatrix.mapPoints(it) }
+        val gap = dp(MIN_REGION_DP) / currentScale
+        val b = heldBounds
+        if (heldEdges and EDGE_LEFT != 0) b.left = p[0].coerceIn(0f, b.right - gap)
+        if (heldEdges and EDGE_RIGHT != 0) b.right = p[0].coerceIn(b.left + gap, bmp.width.toFloat())
+        if (heldEdges and EDGE_TOP != 0) b.top = p[1].coerceIn(0f, b.bottom - gap)
+        if (heldEdges and EDGE_BOTTOM != 0) b.bottom = p[1].coerceIn(b.top + gap, bmp.height.toFloat())
+        invalidate()
+    }
+
+    fun releaseEdge(): Rect {
+        heldEdges = 0
+        performHapticFeedback(
+            if (Build.VERSION.SDK_INT >= 30) HapticFeedbackConstants.CONFIRM else HapticFeedbackConstants.CONTEXT_CLICK
+        )
+        return Rect().also { heldBounds.roundOut(it) }
+    }
+
     private fun dropHeld() {
         objectGlow.cancel()
         matrixAnimator?.cancel()
@@ -894,6 +945,18 @@ class SelectableOcrView @JvmOverloads constructor(
         regionDimPaint.alpha = REGION_DIM_ALPHA
         canvas.restore()
         drawHeldRect(canvas, heldAlpha)
+        val r = tmpRect
+        val long = dp(HANDLE_LENGTH_DP) / 2f
+        val thick = dp(HANDLE_THICK_DP) / 2f
+        edgeHandlePaint.alpha = (HANDLE_ALPHA * heldAlpha).toInt()
+        for ((cx, cy, along) in listOf(
+            Triple(r.centerX(), r.top, true), Triple(r.centerX(), r.bottom, true),
+            Triple(r.left, r.centerY(), false), Triple(r.right, r.centerY(), false),
+        )) {
+            val hw = if (along) long else thick
+            val hh = if (along) thick else long
+            canvas.drawRoundRect(cx - hw, cy - hh, cx + hw, cy + hh, thick, thick, edgeHandlePaint)
+        }
     }
 
     private fun drawHeldRect(canvas: Canvas, strength: Float) {
@@ -1536,6 +1599,14 @@ class SelectableOcrView @JvmOverloads constructor(
         private const val CODE_FILL_ALPHA = 0x33
         private const val REGION_DIM_ALPHA = 0x80
         private const val MIN_REGION_DP = 24f
+        private const val EDGE_GRAB_DP = 28f
+        private const val HANDLE_LENGTH_DP = 22f
+        private const val HANDLE_THICK_DP = 4f
+        private const val HANDLE_ALPHA = 230
+        private const val EDGE_LEFT = 1
+        private const val EDGE_RIGHT = 2
+        private const val EDGE_TOP = 4
+        private const val EDGE_BOTTOM = 8
         private const val REGION_SWEEP_MS = 1600L
         private const val REGION_FINISH_MS = 650L
         private const val REGION_FOCUS_MS = 650L

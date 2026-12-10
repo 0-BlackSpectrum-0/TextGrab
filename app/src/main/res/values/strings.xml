@@ -4,7 +4,7 @@
     <string name="intent_extract_text">Extract text</string>
     <string name="tile_label">OCR screenshot</string>
 
-    <string name="home_subtitle">Recognition and translation run on this device — no Google services. Internet is only used to download language packs.</string>
+    <string name="home_subtitle">Text recognition runs on this device and needs no Google services. Translation runs on device too, unless you choose a cloud engine. Internet is used only for language packs, cloud engines and update checks.</string>
     <string name="home_hint">Share any image to TextGrab, or add the \"OCR screenshot\" tile to quick settings: tap the tile, select the text.</string>
     <string name="pick_image">Choose image</string>
     <string name="camera">Camera</string>
@@ -98,6 +98,10 @@
     <string name="a11y_setup_summary">Enable TextGrab under accessibility so the tile can capture the screen</string>
     <string name="a11y_label">TextGrab screen capture</string>
     <string name="a11y_description">Takes a screenshot when you tap the tile or use the assistant gesture, and keeps TextGrab running so captures open instantly. It receives no accessibility events, does not read window content and does not observe your input.</string>
+    <string name="a11y_disclosure_title">Accessibility service use</string>
+    <string name="a11y_disclosure_body">TextGrab uses the Android Accessibility Service API. If you accept and turn the service on, TextGrab will:\n\n• Take a screenshot only when you tap the tile or use the assistant gesture.\n• Stay running so captures open instantly.\n\nTextGrab receives no accessibility events, does not read screen content and does not observe what you type. Nothing is collected, sent off your device or shared with anyone.\n\nAccept to continue to the system settings, where you turn the service on yourself. Decline to leave it off.</string>
+    <string name="a11y_accept">Accept</string>
+    <string name="a11y_decline">Decline</string>
     <string name="a11y_not_ready">Screen capture is off. Open TextGrab to turn it on</string>
     <string name="projection_channel">Screen capture</string>
     <string name="projection_active">Screen capture is ready</string>
@@ -106,6 +110,7 @@
     <string name="region_search_text">Search text</string>
     <string name="region_search_image">Search with %1$s</string>
     <string name="region_search_image_any">Search image</string>
+    <string name="search_with">Search with</string>
     <string name="save">Save</string>
     <string name="region_saved">Saved to Pictures</string>
     <string name="region_save_failed">Could not save the image</string>
@@ -115,4 +120,12 @@
     <string name="buymeacoffee_url" translatable="false">https://buymeacoffee.com/ahmetcanarslan</string>
     <string name="color_tap_to_copy">Tap to copy</string>
     <string name="color_pick">Pick color</string>
+    <string name="auto_check_updates">Auto check updates</string>
+    <string name="update_available_title">Update available</string>
+    <string name="update_available_message">Version %1$s is available on GitHub.</string>
+    <string name="update_download">Download</string>
+    <string name="update_skip_version">Skip this version</string>
+    <string name="update_check">Check for updates</string>
+    <string name="update_up_to_date">You\'re up to date</string>
+    <string name="update_check_failed">Could not check for updates</string>
 </resources>

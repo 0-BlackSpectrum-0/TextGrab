@@ -26,6 +26,10 @@ import android.os.Bundle
 import android.view.HapticFeedbackConstants
 import android.view.MotionEvent
 import android.view.View
+import androidx.core.view.updateLayoutParams
+import android.view.Gravity
+import android.content.pm.ActivityInfo
+import android.content.res.Configuration
 import android.view.animation.OvershootInterpolator
 import android.widget.TextView
 import androidx.activity.addCallback
@@ -198,7 +202,14 @@ open class MainActivity : AppCompatActivity(), SelectableOcrView.Listener {
         OcrEngine.warmUp()
 
         binding.btnAccessibility.setOnClickListener {
-            runCatching { startActivity(Intent(android.provider.Settings.ACTION_ACCESSIBILITY_SETTINGS)) }
+            MaterialAlertDialogBuilder(this)
+                .setTitle(R.string.a11y_disclosure_title)
+                .setMessage(R.string.a11y_disclosure_body)
+                .setNegativeButton(R.string.a11y_decline, null)
+                .setPositiveButton(R.string.a11y_accept) { _, _ ->
+                    runCatching { startActivity(Intent(android.provider.Settings.ACTION_ACCESSIBILITY_SETTINGS)) }
+                }
+                .show()
         }
 
         binding.btnSetAssistant.setOnClickListener {
@@ -227,6 +238,36 @@ open class MainActivity : AppCompatActivity(), SelectableOcrView.Listener {
         }
         binding.rowEngine.setOnClickListener {
             startActivity(Intent(this, TranslationEnginesActivity::class.java))
+        }
+
+        val updatePrefs = getSharedPreferences(UpdateChecker.PREFS, MODE_PRIVATE)
+        binding.switchAutoUpdate.isChecked = updatePrefs.getBoolean(UpdateChecker.KEY_AUTO_CHECK, false)
+        binding.rowAutoUpdate.setOnClickListener {
+            binding.switchAutoUpdate.toggle()
+            updatePrefs.edit().putBoolean(UpdateChecker.KEY_AUTO_CHECK, binding.switchAutoUpdate.isChecked).apply()
+        }
+        if (savedInstanceState == null && this !is CaptureViewerActivity && binding.switchAutoUpdate.isChecked) {
+            lifecycleScope.launch {
+                val release = withContext(Dispatchers.IO) { runCatching { UpdateChecker.fetchLatest() }.getOrNull() }
+                if (release != null && UpdateChecker.shouldOffer(this@MainActivity, release)) {
+                    UpdateChecker.showDialog(this@MainActivity, release)
+                }
+            }
+        }
+
+        binding.rowCheckUpdate.setOnClickListener { row ->
+            row.isEnabled = false
+            binding.updateProgress.show()
+            lifecycleScope.launch {
+                val release = withContext(Dispatchers.IO) { runCatching { UpdateChecker.fetchLatest() }.getOrNull() }
+                binding.updateProgress.hide()
+                row.isEnabled = true
+                when {
+                    release == null -> Snackbar.make(binding.root, R.string.update_check_failed, Snackbar.LENGTH_SHORT).show()
+                    UpdateChecker.isNewer(release.tag, BuildConfig.VERSION_NAME) -> UpdateChecker.showDialog(this@MainActivity, release)
+                    else -> Snackbar.make(binding.root, R.string.update_up_to_date, Snackbar.LENGTH_SHORT).show()
+                }
+            }
         }
 
         binding.rowDonate.setOnClickListener {
@@ -371,6 +412,9 @@ open class MainActivity : AppCompatActivity(), SelectableOcrView.Listener {
             captureRequested -> {
                 val captured = CaptureHolder.take()
                 if (captured != null) {
+                    if (this is CaptureViewerActivity && captured.bitmap.width > captured.bitmap.height) {
+                        requestedOrientation = ActivityInfo.SCREEN_ORIENTATION_SENSOR_LANDSCAPE
+                    }
                     launchedWithImage = true
                     openCapture(captured)
                 } else if (this is CaptureViewerActivity) finish() else showHome()
@@ -652,9 +696,12 @@ open class MainActivity : AppCompatActivity(), SelectableOcrView.Listener {
             view.findViewById<View>(id).isVisible = text.isNotEmpty()
         }
         view.findViewById<TextView>(R.id.regionText).text = text
-        val searchApp = found.firstOrNull()?.first?.activityInfo?.let { android.content.ComponentName(it.packageName, it.name) }
+        var bar: android.widget.PopupWindow? = null
+        var cutouts = emptyList<Pair<Bitmap, android.graphics.Point>>()
+        var adjusting = false
+        var reopening = false
         lifecycleScope.launch {
-            val cutouts = withContext(Dispatchers.Default) {
+            cutouts = withContext(Dispatchers.Default) {
                 runCatching { SubjectCutter.cut(this@MainActivity, shot) }
                     .onFailure { android.util.Log.w("TextGrab", "Subject cut failed", it) }
                     .getOrDefault(emptyList())
@@ -663,22 +710,6 @@ open class MainActivity : AppCompatActivity(), SelectableOcrView.Listener {
             binding.ocrView.highlightObjects(cutouts.map { (cut, at) ->
                 cut to android.graphics.Point(region.left + at.x, region.top + at.y)
             })
-            var bar: android.widget.PopupWindow? = null
-            sheet.setOnDismissListener {
-                bar?.dismiss()
-                binding.ocrView.releaseRegion()
-                slideTopBar(visible = true)
-            }
-            sheet.findViewById<View>(com.google.android.material.R.id.touch_outside)?.setOnTouchListener { _, e ->
-                val at = IntArray(2).also { binding.ocrView.getLocationOnScreen(it) }
-                val index = binding.ocrView.objectAt(e.rawX - at[0], e.rawY - at[1])
-                if (index < 0) return@setOnTouchListener false
-                if (e.actionMasked != MotionEvent.ACTION_UP) return@setOnTouchListener true
-                bar?.dismiss()
-                binding.ocrView.selectObject(index)
-                bar = showObjectBar(sheet, cutouts[index].first, searchApp, binding.ocrView.objectBounds(index).apply { offset(at[0].toFloat(), at[1].toFloat()) })
-                true
-            }
         }
         view.findViewById<View>(R.id.regionCopy).setOnClickListener {
             lifecycleScope.launch {
@@ -729,26 +760,87 @@ open class MainActivity : AppCompatActivity(), SelectableOcrView.Listener {
             sheet.dismiss()
         }
         sheet.setContentView(view)
+        sheet.findViewById<View>(com.google.android.material.R.id.touch_outside)?.setOnTouchListener { _, e ->
+            val at = IntArray(2).also { binding.ocrView.getLocationOnScreen(it) }
+            val x = e.rawX - at[0]
+            val y = e.rawY - at[1]
+            if (e.actionMasked == MotionEvent.ACTION_DOWN) adjusting = binding.ocrView.grabEdge(x, y)
+            if (adjusting) {
+                when (e.actionMasked) {
+                    MotionEvent.ACTION_DOWN -> bar?.dismiss()
+                    MotionEvent.ACTION_MOVE -> binding.ocrView.dragEdge(x, y)
+                    MotionEvent.ACTION_UP, MotionEvent.ACTION_CANCEL -> {
+                        adjusting = false
+                        reopening = true
+                        sheet.dismiss()
+                        onRegionSelected(binding.ocrView.releaseEdge())
+                    }
+                }
+                return@setOnTouchListener true
+            }
+            val index = binding.ocrView.objectAt(x, y)
+            if (index < 0) return@setOnTouchListener false
+            if (e.actionMasked != MotionEvent.ACTION_UP) return@setOnTouchListener true
+            bar?.dismiss()
+            binding.ocrView.selectObject(index)
+            bar = showObjectBar(sheet, cutouts[index].first, found, binding.ocrView.objectBounds(index).apply { offset(at[0].toFloat(), at[1].toFloat()) })
+            true
+        }
         sheet.behavior.skipCollapsed = true
         sheet.behavior.state = com.google.android.material.bottomsheet.BottomSheetBehavior.STATE_EXPANDED
         slideAwayOnBack(sheet)
         sheet.window?.setDimAmount(0f)
+        val fullWidth = sheet.behavior.maxWidth
+        val placeSheet = View.OnLayoutChangeListener { root, _, _, _, _, _, _, _, _ ->
+            val panel = sheet.findViewById<View>(com.google.android.material.R.id.design_bottom_sheet) ?: return@OnLayoutChangeListener
+            bar?.dismiss()
+            val side = resources.configuration.orientation == Configuration.ORIENTATION_LANDSCAPE
+            sheet.behavior.maxWidth = if (side) root.width / 2 else fullWidth
+            panel.updateLayoutParams<androidx.coordinatorlayout.widget.CoordinatorLayout.LayoutParams> {
+                gravity = if (side) Gravity.END else Gravity.CENTER_HORIZONTAL
+            }
+            panel.post {
+                val visible = when {
+                    !side -> RectF(0f, 0f, root.width.toFloat(), (root.height - panel.height).toFloat())
+                    panel.left > root.width - panel.right -> RectF(0f, 0f, panel.left.toFloat(), root.height.toFloat())
+                    else -> RectF(panel.right.toFloat(), 0f, root.width.toFloat(), root.height.toFloat())
+                }
+                binding.ocrView.focusRegion(visible)
+            }
+        }
         sheet.setOnShowListener {
-            val panel = sheet.findViewById<View>(com.google.android.material.R.id.design_bottom_sheet)
-            panel?.doOnLayout { binding.ocrView.focusRegion((binding.root.height - it.height).toFloat()) }
+            binding.root.addOnLayoutChangeListener(placeSheet)
+            binding.root.requestLayout()
         }
         slideTopBar(visible = false)
         sheet.setOnDismissListener {
+            binding.root.removeOnLayoutChangeListener(placeSheet)
+            bar?.dismiss()
+            if (reopening) return@setOnDismissListener
             binding.ocrView.releaseRegion()
             slideTopBar(visible = true)
         }
         sheet.show()
     }
 
-    private fun showObjectBar(sheet: BottomSheetDialog, cut: Bitmap, searchApp: android.content.ComponentName?, bounds: RectF): android.widget.PopupWindow {
+    private fun showObjectBar(sheet: BottomSheetDialog, cut: Bitmap, found: List<Triple<android.content.pm.ResolveInfo, CharSequence, android.graphics.drawable.Drawable>>, bounds: RectF): android.widget.PopupWindow {
         val content = layoutInflater.inflate(R.layout.popup_object, null)
+        val engines = content.findViewById<android.view.ViewGroup>(R.id.objectEngines)
+        for (app in found.ifEmpty { listOf(null) }) {
+            val button = layoutInflater.inflate(R.layout.item_object_search, engines, false) as com.google.android.material.button.MaterialButton
+            if (app != null) {
+                button.icon = app.third.constantState?.newDrawable(resources) ?: app.third
+                button.iconTint = null
+                button.contentDescription = getString(R.string.region_search_image, app.second)
+            }
+            button.setOnClickListener {
+                shareRegion(cut, app?.first?.activityInfo?.let { android.content.ComponentName(it.packageName, it.name) })
+                sheet.dismiss()
+            }
+            engines.addView(button)
+        }
         val popup = android.widget.PopupWindow(content, android.view.ViewGroup.LayoutParams.WRAP_CONTENT, android.view.ViewGroup.LayoutParams.WRAP_CONTENT)
-        content.measure(View.MeasureSpec.UNSPECIFIED, View.MeasureSpec.UNSPECIFIED)
+        content.measure(View.MeasureSpec.makeMeasureSpec(binding.root.width, View.MeasureSpec.AT_MOST), View.MeasureSpec.UNSPECIFIED)
         val above = bounds.top - content.measuredHeight
         val y = if (above > binding.root.rootWindowInsets.stableInsetTop) above else bounds.bottom
         val x = (bounds.centerX() - content.measuredWidth / 2f).coerceIn(0f, (binding.root.width - content.measuredWidth).toFloat())
@@ -771,7 +863,21 @@ open class MainActivity : AppCompatActivity(), SelectableOcrView.Listener {
                 if (Build.VERSION.SDK_INT < 33) Snackbar.make(binding.root, R.string.copied, Snackbar.LENGTH_SHORT).show()
             }
         })
-        content.findViewById<View>(R.id.objectSearch).setOnClickListener(act { shareRegion(cut, searchApp) })
+        content.findViewById<View>(R.id.objectSearch).setOnClickListener {
+            val searchBar = content.findViewById<View>(R.id.objectSearchBar)
+            if (searchBar.isVisible) return@setOnClickListener
+            searchBar.isVisible = true
+            content.measure(View.MeasureSpec.makeMeasureSpec(binding.root.width, View.MeasureSpec.AT_MOST), View.MeasureSpec.UNSPECIFIED)
+            val newY = if (y == above) bounds.top - content.measuredHeight else y
+            val newX = (bounds.centerX() - content.measuredWidth / 2f).coerceIn(0f, (binding.root.width - content.measuredWidth).toFloat())
+            popup.update(newX.toInt(), newY.toInt(), content.measuredWidth, content.measuredHeight)
+            searchBar.alpha = 0f
+            searchBar.translationY = -searchBar.measuredHeight / 2f
+            searchBar.scaleX = 0.8f
+            searchBar.scaleY = 0.8f
+            searchBar.pivotY = 0f
+            searchBar.animate().alpha(1f).translationY(0f).scaleX(1f).scaleY(1f).setDuration(SPRING_MS).setInterpolator(SelectableOcrView.EMPHASIZED_DECELERATE)
+        }
         content.findViewById<View>(R.id.objectShare).setOnClickListener(act { shareRegion(cut) })
         content.findViewById<View>(R.id.objectSave).setOnClickListener(act { saveRegion(cut) })
         popup.showAtLocation(sheet.window!!.decorView, android.view.Gravity.NO_GRAVITY, x.toInt(), y.toInt())
